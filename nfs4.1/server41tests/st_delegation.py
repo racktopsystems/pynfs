@@ -535,3 +535,70 @@ def testDelegRecallUsesReplacementSession(t, env):
 
     res = sess_nocb.compound([op.putfh(fh), op.delegreturn(deleg.read.stateid)])
     check(res, [NFS4_OK, NFS4ERR_BAD_STATEID])
+
+
+def _open_write_deleg(t, sess, name):
+    """Keep the original OPEN stateid so we can close it after DELEGRETURN."""
+    access = OPEN4_SHARE_ACCESS_BOTH | OPEN4_SHARE_ACCESS_WANT_WRITE_DELEG
+    res = create_file(sess, name, access=access)
+    check(res)
+    if not _got_deleg(res.resarray[-2].delegation):
+        res = open_file(sess, name, access=access)
+        check(res)
+    fh = res.resarray[-1].object
+    opened = res.resarray[-2]
+    deleg = opened.delegation
+    if deleg.delegation_type != OPEN_DELEGATE_WRITE:
+        if deleg.delegation_type == OPEN_DELEGATE_READ:
+            check(sess.compound([op.putfh(fh),
+                                 op.delegreturn(deleg.read.stateid)]))
+        check(close_file(sess, fh, opened.stateid))
+        t.fail_support("Server did not grant a write delegation")
+    return fh, opened.stateid, deleg.write.stateid
+
+
+def testRecallOnAnonymousRead(t, env):
+    """An anonymous READ should recall a write delegation on the backchannel.
+
+    An all-zero stateid triggers recall without an OPEN owner on the
+    requesting side. The server must use the delegation holder's callback
+    protocol even when it has no client associated with the conflict.
+
+    FLAGS: deleg writedelegations read all
+    CODE: DELEG28
+    """
+    recall = threading.Event()
+
+    def pre_hook(arg, cb_env):
+        recall.fh = arg.fh
+        recall.stateid = arg.stateid
+        cb_env.notify = recall.set
+
+    name = env.testname(t)
+    holder = env.c1.new_client_session(name)
+    reader = env.c1.new_client_session(name + b"_reader")
+    fh, opened, deleg = _open_write_deleg(t, holder, name)
+    holder.client.cb_pre_hook(OP_CB_RECALL, pre_hook)
+    read = [op.putfh(fh), op.read(nfs4lib.state00, 0, 1)]
+    try:
+        check(holder.compound([op.putfh(fh), op.write(opened, 0, FILE_SYNC4,
+                                                     b"x")]))
+        slot = reader.compound_async(read)
+        completed = recall.wait(5)
+    finally:
+        holder.client.cb_pre_hook(OP_CB_RECALL)
+        returned = holder.compound([op.putfh(fh), op.delegreturn(deleg)])
+        closed = close_file(holder, fh, opened)
+
+    res = reader.listen(slot)
+    if not completed:
+        fail("No CB_RECALL for anonymous READ (got %s)" % nfsstat4[res.status])
+    if recall.fh != fh or recall.stateid.other != deleg.other:
+        fail("CB_RECALL did not identify the granted write delegation")
+    check(returned)
+    check(closed)
+    if res.status == NFS4ERR_DELAY:
+        res = reader.compound(read)
+    check(res, msg="Anonymous READ after DELEGRETURN")
+    if res.resarray[-1].data != b"x":
+        fail("Anonymous READ returned unexpected data")
