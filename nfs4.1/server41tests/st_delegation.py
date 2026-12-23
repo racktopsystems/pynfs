@@ -602,3 +602,48 @@ def testRecallOnAnonymousRead(t, env):
     check(res, msg="Anonymous READ after DELEGRETURN")
     if res.resarray[-1].data != b"x":
         fail("Anonymous READ returned unexpected data")
+
+
+def testOpenDelegCurFH(t, env):
+    """Establish a delegated OPEN and byte-range lock before DELEGRETURN.
+
+    A second openowner opened the file locally under a write delegation.
+    Report that OPEN by filehandle and use its stateid to establish a lock.
+    The lock must still be usable after the delegation is returned.
+
+    FLAGS: deleg writedelegations open lock all
+    CODE: DELEG29
+    """
+    name = env.testname(t)
+    sess = env.c1.new_client_session(name)
+    fh, opened, deleg = _open_write_deleg(t, sess, name)
+    owner = open_owner4(0, name + b"_local")
+    claim = open_claim4(CLAIM_DELEG_CUR_FH, oc_delegate_stateid=deleg)
+    request = op.open(0, OPEN4_SHARE_ACCESS_BOTH, OPEN4_SHARE_DENY_NONE,
+                      owner, openflag4(OPEN4_NOCREATE), claim)
+    stateid = None
+    lockid = None
+    try:
+        res = sess.compound([op.putfh(fh), request, op.getfh()])
+        check(res, msg="OPEN with CLAIM_DELEG_CUR_FH")
+        stateid = res.resarray[-2].stateid
+        if res.resarray[-1].object != fh:
+            fail("CLAIM_DELEG_CUR_FH changed the current filehandle")
+        lockowner = open_to_lock_owner4(0, stateid, 0, lock_owner4(0, name))
+        res = sess.compound([op.putfh(fh),
+                             op.lock(WRITE_LT, False, 0, 1,
+                                     locker4(True, lockowner))])
+        check(res, msg="LOCK using the CLAIM_DELEG_CUR_FH stateid")
+        lockid = res.resarray[-1].lock_stateid
+    finally:
+        returned = sess.compound([op.putfh(fh), op.delegreturn(deleg)])
+        if lockid is not None:
+            unlocked = sess.compound([op.putfh(fh),
+                                      op.locku(WRITE_LT, 0, lockid, 0, 1)])
+        if stateid is not None:
+            closed = close_file(sess, fh, stateid)
+        original = close_file(sess, fh, opened)
+    check(returned)
+    check(unlocked, msg="LOCKU after DELEGRETURN")
+    check(closed)
+    check(original)
