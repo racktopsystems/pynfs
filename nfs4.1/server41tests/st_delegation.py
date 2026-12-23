@@ -2,7 +2,8 @@ from .st_create_session import create_session
 from .st_open import open_claim4
 from xdrdef.nfs4_const import *
 
-from .environment import check, fail, create_file, open_file, close_file, do_getattrdict
+from .environment import (check, fail, create_file, open_file, close_file,
+                          create_obj, do_getattrdict)
 from xdrdef.nfs4_type import *
 import nfs_ops
 op = nfs_ops.NFS4ops()
@@ -537,13 +538,13 @@ def testDelegRecallUsesReplacementSession(t, env):
     check(res, [NFS4_OK, NFS4ERR_BAD_STATEID])
 
 
-def _open_write_deleg(t, sess, name):
+def _open_write_deleg(t, sess, name, path=None):
     """Keep the original OPEN stateid so we can close it after DELEGRETURN."""
     access = OPEN4_SHARE_ACCESS_BOTH | OPEN4_SHARE_ACCESS_WANT_WRITE_DELEG
-    res = create_file(sess, name, access=access)
+    res = create_file(sess, name, path=path, access=access)
     check(res)
     if not _got_deleg(res.resarray[-2].delegation):
-        res = open_file(sess, name, access=access)
+        res = open_file(sess, name, path=path, access=access)
         check(res)
     fh = res.resarray[-1].object
     opened = res.resarray[-2]
@@ -614,9 +615,35 @@ def testOpenDelegCurFH(t, env):
     FLAGS: deleg writedelegations open lock all
     CODE: DELEG29
     """
+    _test_open_deleg_cur_fh(t, env)
+
+
+def testOpenDelegCurFHChmod(t, env):
+    """Report a delegated OPEN and lock after the owner changes mode to 0444.
+
+    The owner opened and locked the file locally under a write delegation
+    before removing write permission. Reporting that OPEN on delegation
+    return should preserve the owner's existing access.
+
+    FLAGS: deleg writedelegations open lock setattr all
+    CODE: DELEG30
+    """
+    _test_open_deleg_cur_fh(t, env, chmod=True)
+
+
+def _test_open_deleg_cur_fh(t, env, chmod=False):
     name = env.testname(t)
     sess = env.c1.new_client_session(name)
-    fh, opened, deleg = _open_write_deleg(t, sess, name)
+    path = None
+    if chmod:
+        if env.opts.flavor != AUTH_SYS:
+            t.fail_support("Requires AUTH_SYS for a non-root file owner")
+        # Run as a non-root owner even when the test suite uses root.
+        directory = env.opts.home + [name]
+        check(create_obj(sess, directory, attrs={FATTR4_MODE: 0o1777}))
+        sess.cred = env.cred2
+        path = directory + [b"file"]
+    fh, opened, deleg = _open_write_deleg(t, sess, name, path)
     owner = open_owner4(0, name + b"_local")
     claim = open_claim4(CLAIM_DELEG_CUR_FH, oc_delegate_stateid=deleg)
     request = op.open(0, OPEN4_SHARE_ACCESS_BOTH, OPEN4_SHARE_DENY_NONE,
@@ -624,6 +651,18 @@ def testOpenDelegCurFH(t, env):
     stateid = None
     lockid = None
     try:
+        if chmod:
+            write = ACCESS4_MODIFY | ACCESS4_EXTEND
+            res = sess.compound([op.putfh(fh), op.access(write)])
+            check(res, msg="Check write access before chmod")
+            if res.resarray[-1].access & write != write:
+                t.fail_support("File owner lacks write access before chmod")
+            res = sess.compound([op.putfh(fh),
+                                 op.setattr(opened, {FATTR4_MODE: 0o444}),
+                                 op.access(write)])
+            check(res, msg="Change mode to 0444 under a write delegation")
+            if res.resarray[-1].access & write:
+                t.fail_support("Owner still has write access after chmod 0444")
         res = sess.compound([op.putfh(fh), request, op.getfh()])
         check(res, msg="OPEN with CLAIM_DELEG_CUR_FH")
         stateid = res.resarray[-2].stateid
@@ -643,7 +682,15 @@ def testOpenDelegCurFH(t, env):
         if stateid is not None:
             closed = close_file(sess, fh, stateid)
         original = close_file(sess, fh, opened)
+        if path is not None:
+            removed = sess.compound(nfs4lib.use_obj(directory) +
+                                    [op.remove(path[-1])])
+            rmdir = sess.compound(env.home + [op.remove(name)],
+                                  credinfo=env.cred1)
     check(returned)
     check(unlocked, msg="LOCKU after DELEGRETURN")
     check(closed)
     check(original)
+    if path is not None:
+        check(removed)
+        check(rmdir)
